@@ -1193,11 +1193,38 @@ serve(async (req) => {
     if (action === "customers.list") {
       // A lista ia até 500 clientes e o PostgREST corta cada resposta em 1000.
       // Com a cartela da loja nova passa disso, então busca em páginas.
-      const all: unknown[] = [];
+      // Clientes específicos: o painel atualiza só quem acabou de salvar.
+      let ids: string[] | null = Array.isArray(payload?.ids)
+        ? (payload.ids as unknown[]).filter((v): v is string => typeof v === "string" && /^[0-9a-f-]{36}$/i.test(v)).slice(0, 100)
+        : null;
+      // Só quem mudou desde o último carregamento (ao voltar para a aba):
+      // cadastro alterado ou endereço novo, que é o que um pedido grava.
+      const changedSince = typeof payload?.changedSince === "string" && !Number.isNaN(Date.parse(payload.changedSince))
+        ? new Date(payload.changedSince).toISOString()
+        : null;
+      if (!ids && changedSince) {
+        const [byCustomer, byAddress] = await Promise.all([
+          adminClient.from("customers").select("id").gte("updated_at", changedSince).limit(200),
+          adminClient.from("addresses").select("customer_id").gte("created_at", changedSince).not("customer_id", "is", null).limit(200),
+        ]);
+        if (byCustomer.error) throw byCustomer.error;
+        if (byAddress.error) throw byAddress.error;
+        const changed = [...new Set([
+          ...(byCustomer.data ?? []).map((r: any) => r.id),
+          ...(byAddress.data ?? []).map((r: any) => r.customer_id),
+        ])];
+        if (!changed.length) return json({ data: [] });
+        // Muita coisa mudou: manda a lista inteira, o painel substitui.
+        if (changed.length <= 100) ids = changed;
+      }
+
+      const all: any[] = [];
       for (let from = 0; from < 10000; from += 1000) {
-        const { data, error } = await adminClient
+        let query = adminClient
           .from("customers")
-          .select("*, addresses(id, street, number, neighborhood, city, state, complement, zip, ibge_code, reference, is_primary)")
+          .select("*, addresses(id, street, number, neighborhood, city, state, complement, zip, ibge_code, reference, is_primary)");
+        if (ids) query = query.in("id", ids.length ? ids : ["00000000-0000-0000-0000-000000000000"]);
+        const { data, error } = await query
           .order("created_at", { ascending: false })
           // Mais recente primeiro: a tela usa o primeiro principal da lista,
           // o mesmo que customers.save atualiza.
@@ -1206,6 +1233,20 @@ serve(async (req) => {
         if (error) throw error;
         all.push(...(data ?? []));
         if (!data || data.length < 1000) break;
+      }
+      // Cada pedido grava de novo o endereço do cliente (3 mil linhas para mil
+      // endereços diferentes). Vai uma cópia de cada, a mais recente; o
+      // principal que a tela mostra continua o mesmo.
+      for (const c of all) {
+        if (!Array.isArray(c.addresses) || c.addresses.length < 2) continue;
+        const seen = new Set<string>();
+        c.addresses = c.addresses.filter((a: any) => {
+          const key = [a.street, a.number, a.neighborhood, a.city, a.state, a.complement, a.zip, a.ibge_code, a.reference, a.is_primary]
+            .map((v) => String(v ?? "").trim().toLowerCase()).join("|");
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
       }
       return json({ data: all });
     }

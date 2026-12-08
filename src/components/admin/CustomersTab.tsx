@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef, useDeferredValue } from "react";
 import { useNavigate } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -24,13 +24,19 @@ const PREFILL_KEY = "admin-new-order-customer";
 
 const normalizePhone = (value: string) => value.replace(/\D/g, "");
 
+/** A tabela desenha de 100 em 100: mil linhas de uma vez travavam a digitação na busca. */
+const PAGE_SIZE = 100;
+
+/** Mais recente primeiro, como vem do servidor. */
+const byCreatedDesc = (a: AdminCustomerRow, b: AdminCustomerRow) => b.created_at.localeCompare(a.created_at);
+
 const maskCep = (value: string) => {
   const digits = value.replace(/\D/g, "").slice(0, 8);
   if (digits.length <= 5) return digits;
   return `${digits.slice(0, 5)}-${digits.slice(5)}`;
 };
 
-export function CustomersTab() {
+export function CustomersTab({ active = true }: { active?: boolean } = {}) {
   const { toast } = useToast();
   const navigate = useNavigate();
   const [customers, setCustomers] = useState<AdminCustomerRow[]>([]);
@@ -76,11 +82,18 @@ export function CustomersTab() {
   const [deleteTarget, setDeleteTarget] = useState<AdminCustomerRow | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  // Hora do último carregamento: ao voltar para a aba, busca só quem mudou
+  // depois disso. Volta 5 minutos para cobrir relógio adiantado.
+  const lastFetchRef = useRef<number>(0);
+
   const fetchCustomers = async () => {
     setLoading(true);
+    const startedAt = Date.now();
     try {
       const data = await adminApi.listCustomers();
       setCustomers(data ?? []);
+      lastFetchRef.current = startedAt;
     } catch (err) {
       const message = err instanceof Error ? err.message : "Erro ao carregar clientes";
       toast({ title: "Erro", description: message, variant: "destructive" });
@@ -89,21 +102,67 @@ export function CustomersTab() {
     }
   };
 
+  /** Troca na lista os clientes que vieram do servidor e acrescenta os novos. */
+  const mergeCustomers = (rows: AdminCustomerRow[]) => {
+    if (!rows.length) return;
+    const fresh = new Map(rows.map((c) => [c.id, c]));
+    setCustomers((prev) => {
+      const kept = prev.map((c) => fresh.get(c.id) ?? c);
+      const known = new Set(prev.map((c) => c.id));
+      const added = rows.filter((c) => !known.has(c.id));
+      return added.length ? [...added, ...kept].sort(byCreatedDesc) : kept;
+    });
+  };
+
+  const refreshCustomers = async (ids: string[]) => {
+    try {
+      mergeCustomers(await adminApi.listCustomers({ ids }));
+    } catch {
+      fetchCustomers();
+    }
+  };
+
+  const refreshChanged = async () => {
+    if (!lastFetchRef.current) return;
+    const startedAt = Date.now();
+    try {
+      const rows = await adminApi.listCustomers({
+        changedSince: new Date(lastFetchRef.current - 5 * 60_000).toISOString(),
+      });
+      mergeCustomers(rows ?? []);
+      lastFetchRef.current = startedAt;
+    } catch { /* fica a lista que já está na tela */ }
+  };
+
   useEffect(() => { fetchCustomers(); }, []);
 
+  // A aba fica montada ao trocar de aba; ao voltar, só o que mudou.
+  const wasActive = useRef(active);
+  useEffect(() => {
+    if (active && !wasActive.current) refreshChanged();
+    wasActive.current = active;
+  }, [active]);
+
+  // Texto de busca de cada cliente, montado uma vez por carregamento e não a
+  // cada tecla.
+  const searchIndex = useMemo(() => customers.map((c) => ({
+    c,
+    text: [
+      c.name, c.legal_name, c.phone, c.email,
+      ...(c.addresses ?? []).flatMap((a) => [a.street, a.neighborhood]),
+    ].map((v) => normalize(v || "")).join("\u0001"),
+    cnpj: c.cnpj || "",
+  })), [customers]);
+
+  const deferredSearch = useDeferredValue(search);
   const filtered = useMemo(() => {
-    if (!search) return customers;
-    const s = normalize(search);
-    return customers.filter((c) => {
-      if (normalize(c.name).includes(s)) return true;
-      if (normalize(c.legal_name || "").includes(s)) return true;
-      if (normalize(c.phone || "").includes(s)) return true;
-      if ((c.cnpj || "").includes(s)) return true;
-      if (normalize(c.email || "").includes(s)) return true;
-      if (c.addresses?.some((a) => normalize(a.street).includes(s) || normalize(a.neighborhood).includes(s))) return true;
-      return false;
-    });
-  }, [customers, search]);
+    if (!deferredSearch) return customers;
+    const s = normalize(deferredSearch);
+    return searchIndex.filter((x) => x.text.includes(s) || x.cnpj.includes(s)).map((x) => x.c);
+  }, [customers, searchIndex, deferredSearch]);
+
+  useEffect(() => { setVisibleCount(PAGE_SIZE); }, [deferredSearch]);
+  const visible = filtered.length > visibleCount ? filtered.slice(0, visibleCount) : filtered;
 
   const getPrimaryAddress = (c: AdminCustomerRow) =>
     c.addresses?.find((a) => a.is_primary) ?? c.addresses?.[0] ?? null;
@@ -223,7 +282,7 @@ export function CustomersTab() {
       const zipDigits = formZip.replace(/\D/g, "");
       if (!ibge && zipDigits.length === 8) ibge = (await lookupCep(zipDigits))?.ibge ?? "";
 
-      await adminApi.saveCustomer({
+      const saved = await adminApi.saveCustomer({
         id: editing?.id,
         name: formName.trim() || "Sem nome",
         phone: normalizePhone(formPhone) || "",
@@ -249,7 +308,7 @@ export function CustomersTab() {
       toast({ title: editing ? "Cliente atualizado com sucesso." : "Cliente cadastrado!" });
       setFormOpen(false);
       setDuplicateWarning(null); setForceCreate(false);
-      fetchCustomers();
+      if (saved?.id) refreshCustomers([saved.id]); else fetchCustomers();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Erro ao salvar cliente";
       toast({ title: "Erro", description: message, variant: "destructive" });
@@ -264,8 +323,9 @@ export function CustomersTab() {
     try {
       await adminApi.deleteCustomer(deleteTarget.id);
       toast({ title: "Cliente excluído com sucesso." });
+      const removedId = deleteTarget.id;
+      setCustomers((prev) => prev.filter((c) => c.id !== removedId));
       setDeleteTarget(null);
-      fetchCustomers();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Erro ao excluir cliente";
       toast({ title: "Erro", description: message, variant: "destructive" });
@@ -325,7 +385,7 @@ export function CustomersTab() {
                 <TableRow><TableCell colSpan={7} className="text-center py-8 text-muted-foreground">Carregando...</TableCell></TableRow>
               ) : filtered.length === 0 ? (
                 <TableRow><TableCell colSpan={7} className="text-center py-8 text-muted-foreground">Nenhum cliente encontrado.</TableCell></TableRow>
-              ) : filtered.map((c) => (
+              ) : visible.map((c) => (
                 <TableRow key={c.id}>
                   <TableCell>
                     <span className="font-medium">{c.name}</span>
@@ -356,6 +416,14 @@ export function CustomersTab() {
               ))}
             </TableBody>
           </Table>
+          {!loading && filtered.length > visible.length && (
+            <div className="flex items-center justify-center gap-3 border-t p-3 text-sm text-muted-foreground">
+              <span>Mostrando {visible.length} de {filtered.length}</span>
+              <Button size="sm" variant="outline" onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}>
+                Mostrar mais {Math.min(PAGE_SIZE, filtered.length - visible.length)}
+              </Button>
+            </div>
+          )}
         </CardContent>
       </Card>
 

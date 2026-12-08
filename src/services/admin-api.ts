@@ -426,7 +426,9 @@ export const adminApi = {
     payment_due_date?: string | null;
   }) => callAdminApi<{ order_id: string; customer_id: string }>("orders.createAdmin", payload),
 
-  listCustomers: () => callAdminApi<AdminCustomerRow[]>("customers.list"),
+  /** Sem filtro, a cartela inteira; ids ou changedSince (ISO) trazem só esses. */
+  listCustomers: (payload?: { ids?: string[]; changedSince?: string }) =>
+    callAdminApi<AdminCustomerRow[]>("customers.list", payload),
   getCustomerOrders: (customerId: string) =>
     callAdminApi<CustomerOrderRow[]>("customers.orders", { customerId }),
   saveCustomer: (payload: {

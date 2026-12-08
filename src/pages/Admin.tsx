@@ -55,10 +55,12 @@ export default function Admin() {
     const tab = searchParams.get("tab");
     return isValidTab(tab) ? tab : "orders";
   });
-  // Pedidos monta na primeira visita e depois continua montada.
+  // Pedidos e Clientes montam na primeira visita e depois continuam montadas.
   const [ordersVisited, setOrdersVisited] = useState(false);
+  const [customersVisited, setCustomersVisited] = useState(false);
   useEffect(() => {
     if (activeTab === "orders") setOrdersVisited(true);
+    if (activeTab === "customers") setCustomersVisited(true);
   }, [activeTab]);
   const { prefetchOrders, prefetchCustomers, prefetchProducts } = usePrefetchTabs();
 
@@ -170,7 +172,9 @@ export default function Admin() {
               {ordersVisited && <OrdersTab onScheduledCount={handleScheduledCount} active={activeTab === "orders"} />}
             </TabsContent>
             <TabsContent value="new-order"><NewOrderTab /></TabsContent>
-            <TabsContent value="customers"><CustomersTab /></TabsContent>
+            <TabsContent value="customers" forceMount className="data-[state=inactive]:hidden">
+              {customersVisited && <CustomersTab active={activeTab === "customers"} />}
+            </TabsContent>
             <TabsContent value="receivables"><ReceivablesTab /></TabsContent>
             <TabsContent value="products"><ProductsTab /></TabsContent>
             {isOwner && <TabsContent value="reports"><ReportsTab /></TabsContent>}
