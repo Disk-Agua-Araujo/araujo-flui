@@ -282,6 +282,10 @@ export type DeliveryRider = {
 export type OrdersListPayload = {
   page?: number;
   pageSize?: number;
+  /** Pedidos criados a partir deste dia (aaaa-mm-dd). */
+  since?: string;
+  /** Pedidos criados até este dia (aaaa-mm-dd). */
+  until?: string;
 };
 
 export type OrdersListResult = {

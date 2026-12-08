@@ -21,12 +21,14 @@ const ARROW_TITLES: Partial<Record<PeriodPreset, [string, string]>> = {
  * passado...) e modos de escolher qualquer dia, semana, mês, ano ou intervalo.
  */
 export function PeriodFilter({
-  value, onChange, allowAll = true, minYear,
+  value, onChange, allowAll = true, allLabel = "Período: Todos", minYear,
 }: {
   value: PeriodValue;
   onChange: (v: PeriodValue) => void;
   /** Mostra a opção "Todos" (sem filtro de data). */
   allowAll?: boolean;
+  /** Texto da opção "Todos". */
+  allLabel?: string;
   /** Primeiro ano do seletor; sem ele, cinco anos para trás. */
   minYear?: number;
 }) {
@@ -50,7 +52,7 @@ export function PeriodFilter({
         <SelectTrigger className="w-[170px]"><SelectValue placeholder="Período" /></SelectTrigger>
         {/* Lista longa: usa a altura que a tela tiver, para os dois grupos aparecerem sem rolar */}
         <SelectContent className="max-h-[min(40rem,var(--radix-select-content-available-height))]">
-          {allowAll && <SelectItem value="all">Período: Todos</SelectItem>}
+          {allowAll && <SelectItem value="all">{allLabel}</SelectItem>}
           <SelectGroup>
             <SelectLabel>Atalhos</SelectLabel>
             {PERIOD_QUICK.map((q) => <SelectItem key={q.value} value={q.value}>{q.label}</SelectItem>)}

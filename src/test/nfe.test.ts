@@ -71,6 +71,13 @@ describe("checkNfe", () => {
     expect(checkNfe(base({ items: [item({ cfop: null, cstCsosn: null, pisCofinsCst: null, taxGroup: "AGUA" })] }))).toEqual([]);
   });
 
+  it("CFOP de entrada (1102 da nota do fornecedor) não sai junto com a venda", () => {
+    const input = base({ items: [item(), item({ productId: "b2", name: "Caixa de copo descartavel", cfop: "1102" })] });
+    expect(checkNfe(input)).toEqual(["Caixa de copo descartavel: o CFOP 1102 é de entrada (compra). Na venda use o de saída, normalmente 5102."]);
+    // O "Completar agora" mostra o produto para trocar o CFOP.
+    expect(nfeFixes(input).products.map((p) => p.name)).toEqual(["Caixa de copo descartavel"]);
+  });
+
   it("sem grupo, cobra o CST de PIS/COFINS", () => {
     expect(checkNfe(base({ items: [item({ pisCofinsCst: null })] }))).toEqual([
       "Galão Crystal 20L: falta o CST de PIS/COFINS no cadastro do produto.",

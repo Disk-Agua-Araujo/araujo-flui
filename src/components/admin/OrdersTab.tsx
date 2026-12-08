@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,13 +15,14 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Switch } from "@/components/ui/switch";
 import { OrderLabel, type LabelData } from "@/components/OrderLabel";
 import { openWhatsApp, buildOrderMessage } from "@/services/whatsapp";
-import { Search, MessageCircle, Printer, Eye, RefreshCw, ChevronLeft, ChevronRight, Truck, Store, Settings, Plus, UserPlus, Loader2, Trash2, Pencil, CalendarClock, Bell, X, StickyNote, Layers } from "lucide-react";
+import { Search, MessageCircle, Printer, Eye, RefreshCw, ChevronLeft, ChevronRight, Truck, Store, Settings, Plus, UserPlus, Loader2, Trash2, Pencil, CalendarClock, Bell, X, StickyNote, Layers, FileText } from "lucide-react";
 import { PaymentIcon, PAYMENT_LABELS } from "@/components/PaymentIcon";
 import { Textarea } from "@/components/ui/textarea";
 import { QuantityInput } from "@/components/ui/quantity-input";
 import { useToast } from "@/hooks/use-toast";
-import { format } from "date-fns";
+import { addMonths, format } from "date-fns";
 import { PeriodFilter } from "@/components/admin/PeriodFilter";
+import { BillingStatementDialog } from "@/components/admin/BillingStatementDialog";
 import { inPeriod, isoDay, makePeriod, periodBounds, periodRange, type PeriodValue } from "@/lib/period";
 import { Constants } from "@/integrations/supabase/types";
 import { adminApi, type AdminOrderRow, type AdminCustomerRow, type DeliveryRider, type AdminProductRow, type OrderPaymentPayload, type InvoiceRow } from "@/services/admin-api";
@@ -1202,6 +1203,11 @@ function EditOrderModal({
   );
 }
 
+/** Meses que a aba Pedidos carrega ao abrir. */
+const RECENT_MONTHS = 4;
+/** O sistema tem pedidos desde março de 2026. */
+const FIRST_ORDER_YEAR = 2026;
+
 export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: number) => void }) {
   const { toast } = useToast();
   const isMobile = useIsMobile();
@@ -1245,6 +1251,7 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
   const [groupsOpen, setGroupsOpen] = useState(false);
   // Pedidos marcados que vão para a nota agrupada (barra de seleção).
   const [groupPreset, setGroupPreset] = useState<string[] | undefined>(undefined);
+  const [statementOrders, setStatementOrders] = useState<AdminOrderRow[] | null>(null);
 
   // Save customer from order
   const [saveCustomerOrder, setSaveCustomerOrder] = useState<AdminOrderRow | null>(null);
@@ -1323,28 +1330,42 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
     return () => window.removeEventListener("keydown", onKey);
   }, [selectedIds.size, clearSelection]);
 
+  // O painel carrega só os pedidos dos últimos 4 meses. Os mais antigos
+  // continuam no banco e vêm do servidor quando o período escolhido começa
+  // antes disso.
+  const recentSince = useMemo(() => isoDay(addMonths(new Date(), -RECENT_MONTHS)), []);
+  const periodWindow = periodRange(debouncedPeriod);
+  const loadOlder = !!periodWindow.from && periodWindow.from < recentSince;
+  const loadSince = loadOlder ? periodWindow.from! : recentSince;
+  const loadUntil = loadOlder ? periodWindow.to : undefined;
+  const fetchSeq = useRef(0);
+
   const fetchOrders = async () => {
+    const seq = ++fetchSeq.current;
     setLoading(true);
     try {
-      // Paginate internally to bypass the per-request row limit and fetch ALL orders
-      const PAGE = 200;
-      const HARD_CAP = 50000;
-      const all: AdminOrderRow[] = [];
-      let page = 0;
-      while (page * PAGE < HARD_CAP) {
-        const res = await adminApi.listOrders({ page, pageSize: PAGE });
-        const rows = res?.rows ?? [];
-        all.push(...rows);
-        const total = res?.total ?? 0;
-        if (rows.length === 0 || all.length >= total) break;
-        page++;
+      // Primeira página diz o total; as outras vêm de 4 em 4, em paralelo.
+      const PAGE = 1000;
+      const window = { since: loadSince, until: loadUntil };
+      const first = await adminApi.listOrders({ page: 0, pageSize: PAGE, ...window });
+      const all: AdminOrderRow[] = [...(first?.rows ?? [])];
+      const pages = Math.ceil((first?.total ?? 0) / PAGE);
+      for (let p = 1; p < pages; p += 4) {
+        const batch = await Promise.all(
+          Array.from({ length: Math.min(4, pages - p) }, (_, i) =>
+            adminApi.listOrders({ page: p + i, pageSize: PAGE, ...window })),
+        );
+        batch.forEach((res) => all.push(...(res?.rows ?? [])));
       }
+      // Período trocado no meio da busca: vale só a busca mais nova.
+      if (seq !== fetchSeq.current) return;
       setOrders(all);
     } catch (err) {
+      if (seq !== fetchSeq.current) return;
       const message = err instanceof Error ? err.message : "Erro ao carregar pedidos";
       toast({ title: "Erro ao carregar pedidos", description: message, variant: "destructive" });
     } finally {
-      setLoading(false);
+      if (seq === fetchSeq.current) setLoading(false);
     }
   };
 
@@ -1394,9 +1415,12 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
   }, [loading, reminderChecked, scheduledTodayOrOverdue.length]);
 
   useEffect(() => {
-    fetchOrders();
     fetchRiders();
   }, []);
+
+  useEffect(() => {
+    fetchOrders();
+  }, [loadSince, loadUntil]);
 
   const filtered = useMemo(() => {
     let result = orders;
@@ -1464,10 +1488,6 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
     return result;
   }, [orders, dStatus, debouncedPeriod, dPayment, dPix, dSchedule, dInvoice, debouncedSearch, tickNow]);
 
-  const oldestOrderYear = useMemo(
-    () => orders.reduce((min, o) => Math.min(min, new Date(o.created_at).getFullYear()), new Date().getFullYear()),
-    [orders],
-  );
 
   useEffect(() => {
     setCurrentPage(1);
@@ -1786,12 +1806,17 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
       </div>
 
       {/* Período pela data em que o pedido foi criado */}
-      <PeriodFilter value={period} onChange={setPeriod} minYear={oldestOrderYear} />
+      <PeriodFilter value={period} onChange={setPeriod} allLabel={`Últimos ${RECENT_MONTHS} meses`} minYear={FIRST_ORDER_YEAR} />
 
       <div className="flex items-center gap-2 flex-wrap">
         <p className="text-sm text-muted-foreground">
           {filtered.length} pedido{filtered.length !== 1 ? "s" : ""} encontrado{filtered.length !== 1 ? "s" : ""}
         </p>
+        {!loadOlder && (
+          <span className="text-xs text-muted-foreground">
+            Mostrando os últimos {RECENT_MONTHS} meses. Para ver os mais antigos, escolha o período.
+          </span>
+        )}
         {isFiltering && (
           <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
             <Loader2 className="h-3 w-3 animate-spin" /> Filtrando...
@@ -1854,6 +1879,10 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
               <Button size="sm" variant="secondary" className="h-8" title="Juntar os pedidos marcados numa nota fiscal só"
                 onClick={() => { setGroupPreset(Array.from(selectedIds)); setGroupsOpen(true); }}>
                 <Layers className="h-3.5 w-3.5 mr-1" /> Nota agrupada
+              </Button>
+              <Button size="sm" variant="secondary" className="h-8" title="Demonstrativo de cobrança dos pedidos marcados, em PDF"
+                onClick={() => setStatementOrders(selectedOrders)}>
+                <FileText className="h-3.5 w-3.5 mr-1" /> Demonstrativo
               </Button>
               <Button size="sm" variant="destructive" className="h-8" onClick={() => setConfirmAction({ type: "delete" })}>
                 <Trash2 className="h-3.5 w-3.5 mr-1" /> Excluir
@@ -2257,6 +2286,12 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
         onOpenChange={(open) => { setGroupsOpen(open); if (!open) setGroupPreset(undefined); }}
         onChanged={() => { if (groupPreset) clearSelection(); fetchOrders(); }}
         presetOrderIds={groupPreset}
+      />
+
+      <BillingStatementDialog
+        orders={statementOrders ?? []}
+        open={!!statementOrders}
+        onOpenChange={(open) => { if (!open) setStatementOrders(null); }}
       />
 
       <SaveCustomerModal

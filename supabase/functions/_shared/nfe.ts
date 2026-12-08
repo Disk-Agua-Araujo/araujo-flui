@@ -130,6 +130,17 @@ const PAYMENT_CODES: Record<string, { code: string; label?: string }> = {
   card: { code: "99", label: "Cartão" },
 };
 
+/** CFOP do produto que não serve para venda dentro de SP, ou null se serve.
+ *  1xxx, 2xxx e 3xxx são de entrada (compra): misturar com a venda dá a
+ *  recusa "combinação de CFOPs de entrada e saída". */
+export function cfopProblem(cfop: string | null | undefined): string | null {
+  const c = digits(cfop);
+  if (c.length !== 4) return null;
+  if (/^[123]/.test(c)) return `o CFOP ${c} é de entrada (compra). Na venda use o de saída, normalmente 5102.`;
+  if (!c.startsWith("5")) return `o CFOP ${c} não é de venda dentro de SP. Use o de saída, normalmente 5102.`;
+  return null;
+}
+
 /** Ajustes de cadastro que impedem a emissão, em português de balcão. */
 export function checkNfe(input: NfeInput): string[] {
   const problems: string[] = [];
@@ -166,6 +177,8 @@ export function checkNfe(input: NfeInput): string[] {
     if (digits(it.ncm).length !== 8) problems.push(`${it.name}: falta o NCM no cadastro do produto.`);
     if (!it.taxGroup && (digits(it.cfop).length !== 4 || !digits(it.cstCsosn))) {
       problems.push(`${it.name}: falta a tributação (grupo tributário, ou CFOP e CST) no cadastro do produto.`);
+    } else if (!it.taxGroup && cfopProblem(it.cfop)) {
+      problems.push(`${it.name}: ${cfopProblem(it.cfop)}`);
     } else if (!it.taxGroup && !digits(it.pisCofinsCst)) {
       problems.push(`${it.name}: falta o CST de PIS/COFINS no cadastro do produto.`);
     }
@@ -203,7 +216,7 @@ export function nfeFixes(input: NfeInput): NfeFixes {
   const products = input.items
     .filter((it) => {
       const missing = digits(it.ncm).length !== 8
-        || (!it.taxGroup && (digits(it.cfop).length !== 4 || !digits(it.cstCsosn) || !digits(it.pisCofinsCst)));
+        || (!it.taxGroup && (digits(it.cfop).length !== 4 || !!cfopProblem(it.cfop) || !digits(it.cstCsosn) || !digits(it.pisCofinsCst)));
       if (!missing || seen.has(it.productId)) return false;
       seen.add(it.productId);
       return true;

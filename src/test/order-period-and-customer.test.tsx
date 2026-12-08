@@ -28,12 +28,13 @@ const marcos = {
   addresses: [{ id: "a1", street: "Rua das Flores", number: "10", neighborhood: "Centro", city: "Santo André", state: "SP", complement: null, zip: "09000000", reference: null, is_primary: true }],
 };
 
+const listOrders = vi.fn(async (_p: { since?: string; until?: string }) => ({ rows: orders, total: orders.length, page: 0, pageSize: 1000 }));
 const linkOrderCustomer = vi.fn(async () => ({ customer: { id: marcos.id, name: marcos.name, phone: marcos.phone, cnpj: null, type: "PF" } }));
 
 vi.mock("@/services/admin-api", () => ({
   adminApi: new Proxy({}, {
     get: (_t, name) => {
-      if (name === "listOrders") return async () => ({ rows: orders, total: orders.length, page: 0, pageSize: 200 });
+      if (name === "listOrders") return listOrders;
       if (name === "checkInvoice") return async () => ({ problems: [], environment: 1, fixes: { prices: [], products: [], customer: null, address: null } });
       if (name === "listRiders") return async () => [];
       if (name === "searchCustomers") return async () => [marcos];
@@ -57,7 +58,7 @@ Element.prototype.scrollIntoView ??= () => {};
 import { OrdersTab } from "@/components/admin/OrdersTab";
 
 function choosePeriod(label: string) {
-  const trigger = screen.getByText("Período: Todos").closest("button")!;
+  const trigger = screen.getByText("Últimos 4 meses").closest("button")!;
   fireEvent.keyDown(trigger, { key: "Enter" });
   fireEvent.click(screen.getByRole("option", { name: label }));
 }
@@ -103,6 +104,9 @@ describe("Filtro de período e vínculo de cliente", () => {
     fireEvent.change(from, { target: { value: "2025-12-20" } });
     fireEvent.change(to, { target: { value: "2026-08-10" } });
     await count("2 pedidos encontrados");
+    // Abre com os últimos 4 meses; período mais antigo busca no servidor.
+    expect(listOrders.mock.calls[0][0]).toMatchObject({ since: "2026-06-16" });
+    expect(listOrders).toHaveBeenLastCalledWith(expect.objectContaining({ since: "2025-12-20", until: "2026-08-10" }));
   });
 
   it("vincula um cliente já cadastrado a um pedido feito sem cliente", async () => {

@@ -1,6 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.57.4";
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
-import { buildNfePayload, checkNfe, describeNfeError, hasNeighborhood, NFE_BLOQUEIO_MIN, isStillProcessing, mergeGroupOrders, deliveryDay, nfeFixes, type NfeInput } from "../_shared/nfe.ts";
+import { buildNfePayload, cfopProblem, checkNfe, describeNfeError, hasNeighborhood, NFE_BLOQUEIO_MIN, isStillProcessing, mergeGroupOrders, deliveryDay, nfeFixes, type NfeInput } from "../_shared/nfe.ts";
 
 type AdminRole = "admin_owner" | "admin_manager";
 
@@ -812,11 +812,17 @@ serve(async (req) => {
 
     if (action === "orders.list") {
       const page = Math.max(0, Number(payload?.page ?? 0) | 0);
-      const pageSize = Math.min(200, Math.max(1, Number(payload?.pageSize ?? 50) | 0));
+      // Até 1000 por página (o teto do PostgREST): o painel busca as páginas em
+      // paralelo e com menos chamadas.
+      const pageSize = Math.min(1000, Math.max(1, Number(payload?.pageSize ?? 50) | 0));
       const from = page * pageSize;
       const to = from + pageSize - 1;
+      // Janela de datas (criação do pedido). O painel abre com os últimos
+      // 4 meses e só busca os mais antigos quando o período pede.
+      const since = isValidDate(payload?.since) ? payload.since : null;
+      const until = isValidDate(payload?.until) ? payload.until : null;
 
-      const { data, error, count } = await adminClient
+      let listQuery = adminClient
         .from("orders")
         .select(`
           id, channel, delivery_date, delivery_time, status, notes, price_model, created_at, fulfillment_type, payment_method, payment_method_2, payment_amount_1, payment_amount_2, change_for_2, is_split_payment, total_amount, change_for, rider_id, pix_paid, pix_paid_at, em_rota_at, updated_at, updated_by, scheduled_date, scheduled_time, reminder_enabled, reminder_dismissed, payment_due_date, paid_at, paid_by,
@@ -825,8 +831,13 @@ serve(async (req) => {
           order_items(qty, product_id, unit_price, products(name)),
           invoices(id, status, numero, serie, environment, message, created_at),
           invoice_group_orders(group_id)
-        `, { count: "exact" })
+        `, { count: "exact" });
+      if (since) listQuery = listQuery.gte("created_at", `${since}T00:00:00${SAO_PAULO_OFFSET}`);
+      if (until) listQuery = listQuery.lte("created_at", `${until}T23:59:59.999${SAO_PAULO_OFFSET}`);
+      // id desempata: páginas buscadas em paralelo não repetem nem pulam pedido.
+      const { data, error, count } = await listQuery
         .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
         .range(from, to);
       if (error) throw error;
 
@@ -1408,6 +1419,8 @@ serve(async (req) => {
       for (const key of ["ncm", "cest", "cfop", "cst_csosn", "pis_cofins_cst"]) {
         if (key in product) productData[key] = digitsOrNull(product[key]);
       }
+      const badCfop = cfopProblem(productData.cfop as string | null | undefined);
+      if (badCfop) throw new Error(`Produto não salvo: ${badCfop}`);
       if ("origem" in product) {
         const origem = Number(product.origem);
         productData.origem = Number.isInteger(origem) && origem >= 0 && origem <= 8 ? origem : 0;
@@ -2080,6 +2093,8 @@ serve(async (req) => {
         for (const key of ["ncm", "cest", "cfop", "cst_csosn", "pis_cofins_cst"]) {
           if (key in p) patch[key] = digitsOrNull(p[key]);
         }
+        const badCfop = cfopProblem(patch.cfop as string | null | undefined);
+        if (badCfop) throw new Error(`Produto não salvo: ${badCfop}`);
         if ("origem" in p) {
           const origem = Number(p.origem);
           patch.origem = Number.isInteger(origem) && origem >= 0 && origem <= 8 ? origem : 0;

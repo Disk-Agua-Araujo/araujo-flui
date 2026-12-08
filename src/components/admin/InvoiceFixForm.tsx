@@ -25,7 +25,8 @@ export function InvoiceFixForm({ orderId, fixes, onSaved }: { orderId?: string; 
     Object.fromEntries(fixes.products.map((p) => [p.id, {
       ncm: p.ncm ?? "",
       cest: p.cest ?? "",
-      cfop: p.cfop || SUGGESTED.cfop,
+      // CFOP de entrada (1102 da nota do fornecedor) vem trocado pelo de venda.
+      cfop: /^5\d{3}$/.test(p.cfop ?? "") ? p.cfop! : SUGGESTED.cfop,
       cst: p.cstCsosn || SUGGESTED.cst,
       pis: p.pisCofinsCst || SUGGESTED.pis,
       origem: String(p.origem ?? 0),
