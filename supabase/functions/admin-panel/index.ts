@@ -821,6 +821,10 @@ serve(async (req) => {
       // 4 meses e só busca os mais antigos quando o período pede.
       const since = isValidDate(payload?.since) ? payload.since : null;
       const until = isValidDate(payload?.until) ? payload.until : null;
+      // Pedidos específicos: o painel atualiza só o que acabou de mudar.
+      const ids = Array.isArray(payload?.ids)
+        ? (payload.ids as unknown[]).filter((v): v is string => typeof v === "string" && /^[0-9a-f-]{36}$/i.test(v)).slice(0, 100)
+        : null;
 
       let listQuery = adminClient
         .from("orders")
@@ -834,6 +838,7 @@ serve(async (req) => {
         `, { count: "exact" });
       if (since) listQuery = listQuery.gte("created_at", `${since}T00:00:00${SAO_PAULO_OFFSET}`);
       if (until) listQuery = listQuery.lte("created_at", `${until}T23:59:59.999${SAO_PAULO_OFFSET}`);
+      if (ids) listQuery = listQuery.in("id", ids.length ? ids : ["00000000-0000-0000-0000-000000000000"]);
       // id desempata: páginas buscadas em paralelo não repetem nem pulam pedido.
       const { data, error, count } = await listQuery
         .order("created_at", { ascending: false })

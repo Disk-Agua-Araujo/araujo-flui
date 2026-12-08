@@ -286,6 +286,8 @@ export type OrdersListPayload = {
   since?: string;
   /** Pedidos criados até este dia (aaaa-mm-dd). */
   until?: string;
+  /** Só estes pedidos (até 100). */
+  ids?: string[];
 };
 
 export type OrdersListResult = {

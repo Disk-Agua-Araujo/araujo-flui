@@ -51,7 +51,15 @@ export default function Admin() {
   
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState<TabValue>("orders");
+  const [activeTab, setActiveTab] = useState<TabValue>(() => {
+    const tab = searchParams.get("tab");
+    return isValidTab(tab) ? tab : "orders";
+  });
+  // Pedidos monta na primeira visita e depois continua montada.
+  const [ordersVisited, setOrdersVisited] = useState(false);
+  useEffect(() => {
+    if (activeTab === "orders") setOrdersVisited(true);
+  }, [activeTab]);
   const { prefetchOrders, prefetchCustomers, prefetchProducts } = usePrefetchTabs();
 
   const handleScheduledCount = useCallback((count: number) => {
@@ -157,7 +165,10 @@ export default function Admin() {
               </div>
             }
           >
-            <TabsContent value="orders"><OrdersTab onScheduledCount={handleScheduledCount} /></TabsContent>
+            {/* Pedidos fica montada ao trocar de aba: voltar não baixa tudo de novo. */}
+            <TabsContent value="orders" forceMount className="data-[state=inactive]:hidden">
+              {ordersVisited && <OrdersTab onScheduledCount={handleScheduledCount} active={activeTab === "orders"} />}
+            </TabsContent>
             <TabsContent value="new-order"><NewOrderTab /></TabsContent>
             <TabsContent value="customers"><CustomersTab /></TabsContent>
             <TabsContent value="receivables"><ReceivablesTab /></TabsContent>

@@ -1,28 +1,19 @@
-import { useQueryClient } from "@tanstack/react-query";
-import { adminApi } from "@/services/admin-api";
-
+// Adianta só o código das abas, que fica no cache do navegador. Os dados não:
+// cada aba busca os seus ao abrir, e o que vinha antes (todos os clientes com
+// endereços) era baixado e nunca usado.
 export function usePrefetchTabs() {
-  const queryClient = useQueryClient();
-
   const prefetchOrders = () => {
-    queryClient.prefetchQuery({
-      queryKey: ["admin-orders-initial"],
-      queryFn: () => adminApi.listOrders({ page: 1, pageSize: 20 }),
-    });
+    void import("@/components/admin/OrdersTab");
   };
 
   const prefetchCustomers = () => {
-    queryClient.prefetchQuery({
-      queryKey: ["admin-customers"],
-      queryFn: () => adminApi.listCustomers(),
-    });
+    void import("@/components/admin/CustomersTab");
+    void import("@/components/admin/NewOrderTab");
+    void import("@/components/admin/ReceivablesTab");
   };
 
   const prefetchProducts = () => {
-    queryClient.prefetchQuery({
-      queryKey: ["admin-products"],
-      queryFn: () => adminApi.listProducts(),
-    });
+    void import("@/components/admin/ProductsTab");
   };
 
   return { prefetchOrders, prefetchCustomers, prefetchProducts };

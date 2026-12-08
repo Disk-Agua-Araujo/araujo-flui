@@ -2,20 +2,23 @@ import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClientProvider } from "@tanstack/react-query";
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import { CartProvider } from "@/contexts/CartContext";
 import { AuthProvider } from "@/hooks/use-auth";
 import { queryClient } from "@/integrations/react-query";
 import Index from "./pages/Index";
-import OrderPage from "./pages/OrderPage";
-import Catalogo from "./pages/Catalogo";
-import PedidoEmpresa from "./pages/PedidoEmpresa";
-import Loja from "./pages/Loja";
-import Privacidade from "./pages/Privacidade";
-import Termos from "./pages/Termos";
-import AdminLogin from "./pages/AdminLogin";
-import Admin from "./pages/Admin";
-import NotFound from "./pages/NotFound";
+// A home vem no pacote principal; as outras páginas (e o painel) só baixam
+// quando abertas, então o cliente do site não carrega o painel e vice-versa.
+const OrderPage = lazy(() => import("./pages/OrderPage"));
+const Catalogo = lazy(() => import("./pages/Catalogo"));
+const PedidoEmpresa = lazy(() => import("./pages/PedidoEmpresa"));
+const Loja = lazy(() => import("./pages/Loja"));
+const Privacidade = lazy(() => import("./pages/Privacidade"));
+const Termos = lazy(() => import("./pages/Termos"));
+const AdminLogin = lazy(() => import("./pages/AdminLogin"));
+const Admin = lazy(() => import("./pages/Admin"));
+const NotFound = lazy(() => import("./pages/NotFound"));
 
 const App = () => (
   <QueryClientProvider client={queryClient}>
@@ -25,6 +28,7 @@ const App = () => (
           <Toaster />
           <Sonner />
           <BrowserRouter>
+            <Suspense fallback={<div className="min-h-screen" />}>
             <Routes>
               <Route path="/" element={<Index />} />
               <Route path="/pedido" element={<OrderPage />} />
@@ -37,6 +41,7 @@ const App = () => (
               <Route path="/admin" element={<Admin />} />
               <Route path="*" element={<NotFound />} />
             </Routes>
+            </Suspense>
           </BrowserRouter>
         </CartProvider>
       </AuthProvider>

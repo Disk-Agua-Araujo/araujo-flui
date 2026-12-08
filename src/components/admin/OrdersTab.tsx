@@ -1205,10 +1205,16 @@ function EditOrderModal({
 
 /** Meses que a aba Pedidos carrega ao abrir. */
 const RECENT_MONTHS = 4;
+/** Dias que a aba busca de novo quando volta a ficar visível. */
+const RECENT_REFRESH_DAYS = 7;
 /** O sistema tem pedidos desde março de 2026. */
 const FIRST_ORDER_YEAR = 2026;
 
-export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: number) => void }) {
+export function OrdersTab({ onScheduledCount, active = true }: {
+  onScheduledCount?: (count: number) => void;
+  /** A aba fica montada ao trocar de aba; ao voltar, busca só os últimos dias. */
+  active?: boolean;
+}) {
   const { toast } = useToast();
   const isMobile = useIsMobile();
   const [orders, setOrders] = useState<AdminOrderRow[]>([]);
@@ -1340,33 +1346,82 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
   const loadUntil = loadOlder ? periodWindow.to : undefined;
   const fetchSeq = useRef(0);
 
+  const [loadingMore, setLoadingMore] = useState(false);
+
   const fetchOrders = async () => {
     const seq = ++fetchSeq.current;
     setLoading(true);
+    setLoadingMore(false);
     try {
-      // Primeira página diz o total; as outras vêm de 4 em 4, em paralelo.
+      // Os 1000 mais recentes aparecem logo; o resto chega por trás, de 4 em 4
+      // páginas em paralelo, e entra no fim da lista.
       const PAGE = 1000;
       const window = { since: loadSince, until: loadUntil };
       const first = await adminApi.listOrders({ page: 0, pageSize: PAGE, ...window });
-      const all: AdminOrderRow[] = [...(first?.rows ?? [])];
+      // Período trocado no meio da busca: vale só a busca mais nova.
+      if (seq !== fetchSeq.current) return;
+      setOrders(first?.rows ?? []);
+      setLoading(false);
       const pages = Math.ceil((first?.total ?? 0) / PAGE);
+      if (pages <= 1) return;
+      setLoadingMore(true);
+      const rest: AdminOrderRow[] = [];
       for (let p = 1; p < pages; p += 4) {
         const batch = await Promise.all(
           Array.from({ length: Math.min(4, pages - p) }, (_, i) =>
             adminApi.listOrders({ page: p + i, pageSize: PAGE, ...window })),
         );
-        batch.forEach((res) => all.push(...(res?.rows ?? [])));
+        batch.forEach((res) => rest.push(...(res?.rows ?? [])));
       }
-      // Período trocado no meio da busca: vale só a busca mais nova.
       if (seq !== fetchSeq.current) return;
-      setOrders(all);
+      // Junta sem desfazer o que foi editado na tela enquanto carregava.
+      setOrders((prev) => {
+        const seen = new Set(prev.map((o) => o.id));
+        return [...prev, ...rest.filter((o) => !seen.has(o.id))];
+      });
     } catch (err) {
       if (seq !== fetchSeq.current) return;
       const message = err instanceof Error ? err.message : "Erro ao carregar pedidos";
       toast({ title: "Erro ao carregar pedidos", description: message, variant: "destructive" });
     } finally {
-      if (seq === fetchSeq.current) setLoading(false);
+      if (seq === fetchSeq.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
+  };
+
+  /** Busca de novo só estes pedidos; o que o servidor não devolve saiu. */
+  const refreshOrders = async (ids: string[]) => {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return;
+    try {
+      const chunks = Array.from({ length: Math.ceil(unique.length / 100) }, (_, i) => unique.slice(i * 100, i * 100 + 100));
+      const results = await Promise.all(chunks.map((c) => adminApi.listOrders({ ids: c, pageSize: 100 })));
+      const fresh = new Map(results.flatMap((r) => r?.rows ?? []).map((o) => [o.id, o]));
+      const asked = new Set(unique);
+      setOrders((prev) => prev
+        .filter((o) => !asked.has(o.id) || fresh.has(o.id))
+        .map((o) => fresh.get(o.id) ?? o));
+    } catch {
+      fetchOrders();
+    }
+  };
+
+  /** Pedidos dos últimos dias, os que mudam no dia a dia: troca esse trecho da
+   *  lista pelo do servidor (entra pedido novo, sai pedido apagado). */
+  const refreshRecent = async () => {
+    if (loadOlder) return fetchOrders();
+    const since = isoDay(new Date(Date.now() - RECENT_REFRESH_DAYS * 86_400_000));
+    const seq = fetchSeq.current;
+    try {
+      const res = await adminApi.listOrders({ since, pageSize: 1000 });
+      if (seq !== fetchSeq.current) return;
+      const rows = res?.rows ?? [];
+      if ((res?.total ?? 0) > rows.length) return fetchOrders();
+      const start = Date.parse(`${since}T00:00:00-03:00`);
+      setOrders((prev) => [...rows, ...prev.filter((o) => Date.parse(o.created_at) < start)]);
+    } catch { /* a lista atual continua valendo */ }
   };
 
   const fetchRiders = useCallback(async () => {
@@ -1421,6 +1476,12 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
   useEffect(() => {
     fetchOrders();
   }, [loadSince, loadUntil]);
+
+  const wasActive = useRef(active);
+  useEffect(() => {
+    if (active && !wasActive.current) refreshRecent();
+    wasActive.current = active;
+  }, [active]);
 
   const filtered = useMemo(() => {
     let result = orders;
@@ -1585,7 +1646,7 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
       await adminApi.setOrderRider(orderId, newRiderId);
     } catch (err) {
       toast({ title: "Erro ao atribuir motoboy", variant: "destructive" });
-      fetchOrders();
+      refreshOrders([orderId]);
     }
   };
 
@@ -1600,7 +1661,7 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
       await adminApi.togglePixPaid(orderId);
     } catch {
       toast({ title: "Erro ao atualizar pagamento PIX", variant: "destructive" });
-      fetchOrders();
+      refreshOrders([orderId]);
     }
   };
 
@@ -1723,7 +1784,7 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
   };
 
   const handleCustomerSaved = () => {
-    fetchOrders();
+    if (saveCustomerOrder) refreshOrders([saveCustomerOrder.id]);
     setSelectedOrder(null);
   };
 
@@ -1815,6 +1876,11 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
         {!loadOlder && (
           <span className="text-xs text-muted-foreground">
             Mostrando os últimos {RECENT_MONTHS} meses. Para ver os mais antigos, escolha o período.
+          </span>
+        )}
+        {loadingMore && (
+          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+            <Loader2 className="h-3 w-3 animate-spin" /> Carregando os mais antigos...
           </span>
         )}
         {isFiltering && (
@@ -2284,7 +2350,9 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
       <InvoiceGroupsDialog
         open={groupsOpen}
         onOpenChange={(open) => { setGroupsOpen(open); if (!open) setGroupPreset(undefined); }}
-        onChanged={() => { if (groupPreset) clearSelection(); fetchOrders(); }}
+        onChanged={() => {
+          if (groupPreset) { clearSelection(); refreshOrders(groupPreset); } else fetchOrders();
+        }}
         presetOrderIds={groupPreset}
       />
 
@@ -2319,7 +2387,7 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
         onOpenChange={(o) => { if (!o) setEditOrder(null); }}
         order={editOrder}
         riders={riders}
-        onSaved={() => { fetchOrders(); setEditOrder(null); }}
+        onSaved={() => { if (editOrder) refreshOrders([editOrder.id]); setEditOrder(null); }}
         customerName={editOrderLive?.customers?.name ?? null}
         onChangeCustomer={() => setLinkCustomerOrder(editOrderLive)}
       />
@@ -2338,7 +2406,7 @@ export function OrdersTab({ onScheduledCount }: { onScheduledCount?: (count: num
           if (ids.length > 0) {
             try {
               await adminApi.dismissReminders(ids);
-              fetchOrders();
+              refreshOrders(ids);
             } catch { /* silent */ }
           }
         }}
