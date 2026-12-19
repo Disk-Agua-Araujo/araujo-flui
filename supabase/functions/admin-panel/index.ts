@@ -192,20 +192,25 @@ function decodeBase64Utf8(b64: string): string {
   return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
 }
 
-async function lookupIbge(zip: string): Promise<string | null> {
+/** Município oficial do CEP (ViaCEP): código IBGE, nome e UF. */
+async function lookupCep(zip: string): Promise<{ ibge: string; city: string; uf: string } | null> {
   try {
     const res = await fetch(`https://viacep.com.br/ws/${zip}/json/`, { signal: AbortSignal.timeout(8_000) });
     if (!res.ok) return null;
     const data = await res.json();
-    return data?.ibge ? String(data.ibge) : null;
+    return data?.ibge && data?.localidade && data?.uf
+      ? { ibge: String(data.ibge), city: String(data.localidade), uf: String(data.uf) }
+      : null;
   } catch {
     return null;
   }
 }
 
 // Endereço da nota. Pedido antigo, com endereço sem CEP, usa o CEP do mesmo
-// endereço no cadastro do cliente, se existir. Endereço com CEP e sem código
-// IBGE ganha o código aqui (ViaCEP) e fica salvo para a próxima vez.
+// endereço no cadastro do cliente, se existir. Com CEP, o município, a UF e o
+// código IBGE vêm do CEP (ViaCEP) e ficam salvos: o cadastro completa
+// "Santo André" quando a cidade fica em branco, e já saiu nota com "Santo
+// André" e o código de Mauá. Sem resposta do ViaCEP, fica o que está salvo.
 async function completeNfeAddress(addr: any, customerAddresses: any[] | undefined) {
   if (addr && !digitsOrNull(addr.zip)) {
     const twin = customerAddresses?.find((a: any) =>
@@ -217,9 +222,16 @@ async function completeNfeAddress(addr: any, customerAddresses: any[] | undefine
     }
   }
 
-  if (addr && !addr.ibge_code && digitsOrNull(addr.zip)?.length === 8) {
-    addr.ibge_code = await lookupIbge(digitsOrNull(addr.zip)!);
-    if (addr.ibge_code) await adminClient.from("addresses").update({ ibge_code: addr.ibge_code }).eq("id", addr.id);
+  if (addr && digitsOrNull(addr.zip)?.length === 8) {
+    const cep = await lookupCep(digitsOrNull(addr.zip)!);
+    if (cep && (cep.ibge !== addr.ibge_code || cep.city !== addr.city || cep.uf !== addr.state)) {
+      addr.ibge_code = cep.ibge;
+      addr.city = cep.city;
+      addr.state = cep.uf;
+      if (addr.id) {
+        await adminClient.from("addresses").update({ ibge_code: cep.ibge, city: cep.city, state: cep.uf }).eq("id", addr.id);
+      }
+    }
   }
 }
 
@@ -2189,9 +2201,11 @@ serve(async (req) => {
       if (addr?.id && "zip" in addr) {
         const zip = digitsOrNull(addr.zip);
         if (zip && zip.length !== 8) throw new Error("CEP incompleto.");
-        const ibge = zip ? await lookupIbge(zip) : null;
-        if (zip && !ibge) throw new Error("CEP não encontrado. Confira o número.");
-        const { error } = await adminClient.from("addresses").update({ zip, ibge_code: ibge }).eq("id", addr.id);
+        const cep = zip ? await lookupCep(zip) : null;
+        if (zip && !cep) throw new Error("CEP não encontrado. Confira o número.");
+        const { error } = await adminClient.from("addresses")
+          .update(cep ? { zip, ibge_code: cep.ibge, city: cep.city, state: cep.uf } : { zip, ibge_code: null })
+          .eq("id", addr.id);
         if (error) throw error;
       }
       if (addr?.id && "neighborhood" in addr) {

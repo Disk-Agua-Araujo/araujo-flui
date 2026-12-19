@@ -141,6 +141,33 @@ export function cfopProblem(cfop: string | null | undefined): string | null {
   return null;
 }
 
+// O Disk é do Simples Nacional (CRT 1): o ICMS do item vai por CSOSN.
+const CSOSN = new Set(["101", "102", "103", "201", "202", "203", "300", "400", "500", "900"]);
+
+/** Combinação de CFOP, CSOSN, PIS/COFINS e CEST que não fecha, ou null.
+ *  Desde 01/07/2026 a água mineral saiu da substituição tributária em SP
+ *  (Portaria SRE 9/2026): revenda sem ST é CFOP 5102 com CSOSN 102. Com ST
+ *  (refrigerante, por exemplo) é CFOP 5405 com CSOSN 500. Misturar os dois
+ *  foi o que aconteceu com o Galão Crystal Premier 20L em 117 notas. */
+export function taxProblem(it: { cfop: string | null; cstCsosn: string | null; pisCofinsCst?: string | null; cest: string | null }): string | null {
+  const cfop = digits(it.cfop);
+  const cs = digits(it.cstCsosn);
+  const pis = digits(it.pisCofinsCst);
+  const cest = digits(it.cest);
+  if (cs && !CSOSN.has(cs)) return `o CSOSN ${cs} não existe. Empresa do Simples Nacional usa CSOSN, normalmente 102.`;
+  if (cfop === "5405" && cs && cs !== "500") {
+    return `o CFOP 5405 (mercadoria com ICMS já retido por substituição tributária) pede o CSOSN 500, e está ${cs}. Sem substituição tributária, use CFOP 5102 com CSOSN 102.`;
+  }
+  if (cs === "500" && cfop && cfop !== "5405") return `o CSOSN 500 (ICMS já retido por substituição tributária) pede o CFOP 5405, e está ${cfop}.`;
+  if (pis && Number(pis) >= 50 && Number(pis) <= 98) return `o CST de PIS/COFINS ${pis} é de entrada (compra). Na venda use o de saída, normalmente 49.`;
+  if (cest && cest.length !== 7) return `o CEST ${it.cest} tem que ter 7 dígitos.`;
+  return null;
+}
+
+/** Frete cobrado como produto ("frete", "taxa de entrega"): na nota ele vai
+ *  no campo de frete, não como mercadoria, e não precisa de NCM. */
+export const isFreightItem = (name: string) => /^\s*(frete|taxa\s+de\s+entrega|entrega)\s*$/i.test(name.replace(/\s*\(pedido [^)]*\)$/, ""));
+
 /** Ajustes de cadastro que impedem a emissão, em português de balcão. */
 export function checkNfe(input: NfeInput): string[] {
   const problems: string[] = [];
@@ -171,9 +198,13 @@ export function checkNfe(input: NfeInput): string[] {
     }
   }
 
+  const goods = input.items.filter((it) => !isFreightItem(it.name));
   if (input.items.length === 0) problems.push("O pedido não tem itens.");
+  else if (goods.length === 0) problems.push("O pedido só tem frete. A nota precisa de pelo menos uma mercadoria.");
   for (const it of input.items) {
     if (it.unitPrice === null) problems.push(`${it.name}: sem preço no pedido.`);
+  }
+  for (const it of goods) {
     if (digits(it.ncm).length !== 8) problems.push(`${it.name}: falta o NCM no cadastro do produto.`);
     if (!it.taxGroup && (digits(it.cfop).length !== 4 || !digits(it.cstCsosn))) {
       problems.push(`${it.name}: falta a tributação (grupo tributário, ou CFOP e CST) no cadastro do produto.`);
@@ -181,6 +212,10 @@ export function checkNfe(input: NfeInput): string[] {
       problems.push(`${it.name}: ${cfopProblem(it.cfop)}`);
     } else if (!it.taxGroup && !digits(it.pisCofinsCst)) {
       problems.push(`${it.name}: falta o CST de PIS/COFINS no cadastro do produto.`);
+    } else if (!it.taxGroup && taxProblem(it)) {
+      problems.push(`${it.name}: ${taxProblem(it)}`);
+    } else if (it.taxGroup && digits(it.cest) && taxProblem({ cfop: null, cstCsosn: null, cest: it.cest })) {
+      problems.push(`${it.name}: ${taxProblem({ cfop: null, cstCsosn: null, cest: it.cest })}`);
     }
   }
 
@@ -215,8 +250,9 @@ export function nfeFixes(input: NfeInput): NfeFixes {
   const seen = new Set<string>();
   const products = input.items
     .filter((it) => {
+      if (isFreightItem(it.name)) return false;
       const missing = digits(it.ncm).length !== 8
-        || (!it.taxGroup && (digits(it.cfop).length !== 4 || !!cfopProblem(it.cfop) || !digits(it.cstCsosn) || !digits(it.pisCofinsCst)));
+        || (!it.taxGroup && (digits(it.cfop).length !== 4 || !!cfopProblem(it.cfop) || !digits(it.cstCsosn) || !digits(it.pisCofinsCst) || !!taxProblem(it)));
       if (!missing || seen.has(it.productId)) return false;
       seen.add(it.productId);
       return true;
@@ -344,19 +380,26 @@ function groupObservation(lines: string[], totalCents: number): string {
 export function buildNfePayload(input: NfeInput, ambiente: 1 | 2): Record<string, unknown> {
   const c = input.customer!;
   const a = input.address!;
-  const gross = input.items.map((it) => cents((it.unitPrice ?? 0) * it.qty));
-  const sum = gross.reduce((s, g) => s + g, 0);
+  // Frete cobrado como produto sai no campo de frete do último item.
+  const freight = input.items
+    .filter((it) => isFreightItem(it.name))
+    .reduce((s, it) => s + cents((it.unitPrice ?? 0) * it.qty), 0);
+  const goods = input.items.filter((it) => !isFreightItem(it.name));
+  const gross = goods.map((it) => cents((it.unitPrice ?? 0) * it.qty));
+  const sum = gross.reduce((s, g) => s + g, 0) + freight;
   const total = input.totalAmount != null ? cents(input.totalAmount) : sum;
 
   // Total menor que a soma vira desconto rateado pelos itens; maior vira
   // "outras despesas" no último item. A soma da nota bate com o pedido.
   const discounts = gross.map(() => 0);
   let extra = 0;
+  const goodsSum = sum - freight;
   if (total < sum) {
-    const diff = sum - total;
+    // O desconto sai das mercadorias; o frete vai inteiro.
+    const diff = Math.min(sum - total, goodsSum);
     let given = 0;
     gross.forEach((g, i) => {
-      discounts[i] = Math.floor((diff * g) / sum);
+      discounts[i] = Math.floor((diff * g) / goodsSum);
       given += discounts[i];
     });
     for (let i = gross.length - 1; given < diff && i >= 0; i--) {
@@ -380,7 +423,7 @@ export function buildNfePayload(input: NfeInput, ambiente: 1 | 2): Record<string
     : input.channel === "ligacao" || input.channel === "whatsapp" ? 3
     : 9;
 
-  const produtos = input.items.map((it, i) => {
+  const produtos = goods.map((it, i) => {
     const produto: Record<string, unknown> = {
       CodProdutoServico: it.productId.slice(0, 8).toUpperCase(),
       NmProduto: it.name,
@@ -393,7 +436,8 @@ export function buildNfePayload(input: NfeInput, ambiente: 1 | 2): Record<string
     };
     if (digits(it.cest)) produto.CEST = digits(it.cest);
     if (discounts[i]) produto.ValorDesconto = discounts[i] / 100;
-    if (extra && i === input.items.length - 1) produto.ValorOutrasDespesas = extra / 100;
+    if (extra && i === goods.length - 1) produto.ValorOutrasDespesas = extra / 100;
+    if (freight && i === goods.length - 1) produto.ValorFrete = freight / 100;
     if (it.taxGroup) {
       produto.CodTributacao = it.taxGroup;
     } else {
