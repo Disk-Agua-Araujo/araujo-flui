@@ -24,12 +24,18 @@ const CustomersTab = lazy(() =>
 const ReceivablesTab = lazy(() =>
   import("@/components/admin/ReceivablesTab").then((m) => ({ default: m.ReceivablesTab }))
 );
-import { LogOut, Package, ClipboardList, PlusCircle, BarChart3, Users, HandCoins, Loader2 } from "lucide-react";
+const InvoicesTab = lazy(() =>
+  import("@/components/admin/InvoicesTab").then((m) => ({ default: m.InvoicesTab }))
+);
+import { LogOut, Package, ClipboardList, PlusCircle, BarChart3, Users, HandCoins, Loader2, FileText } from "lucide-react";
 import logo from "@/assets/logo.png";
 
-const TAB_VALUES = ["orders", "new-order", "customers", "receivables", "products", "reports"] as const;
+const TAB_VALUES = ["orders", "new-order", "customers", "receivables", "products", "invoices", "reports"] as const;
 
 type TabValue = (typeof TAB_VALUES)[number];
+
+/** Abas só do dono. Notas fica com todos: o financeiro também fala com o contador. */
+const OWNER_TABS: readonly TabValue[] = ["reports"];
 
 function isValidTab(value: string | null): value is TabValue {
   return !!value && TAB_VALUES.includes(value as TabValue);
@@ -41,6 +47,7 @@ const tabConfig = [
   { value: "customers" as const, label: "Clientes", icon: Users },
   { value: "receivables" as const, label: "Receber", icon: HandCoins },
   { value: "products" as const, label: "Produtos", icon: Package },
+  { value: "invoices" as const, label: "Notas", icon: FileText },
   { value: "reports" as const, label: "Relatórios", icon: BarChart3, ownerOnly: true },
 ];
 
@@ -89,7 +96,7 @@ export default function Admin() {
   useEffect(() => {
     const tab = searchParams.get("tab");
     if (isValidTab(tab)) {
-      if (tab === "reports" && !isOwner) {
+      if (OWNER_TABS.includes(tab) && !isOwner) {
         setActiveTab("orders");
         return;
       }
@@ -177,6 +184,7 @@ export default function Admin() {
             </TabsContent>
             <TabsContent value="receivables"><ReceivablesTab /></TabsContent>
             <TabsContent value="products"><ProductsTab /></TabsContent>
+            <TabsContent value="invoices"><InvoicesTab /></TabsContent>
             {isOwner && <TabsContent value="reports"><ReportsTab /></TabsContent>}
           </Suspense>
         </Tabs>

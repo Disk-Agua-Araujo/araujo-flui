@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.57.4";
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { buildNfePayload, cfopProblem, checkNfe, describeNfeError, hasNeighborhood, NFE_BLOQUEIO_MIN, isStillProcessing, mergeGroupOrders, deliveryDay, nfeFixes, type NfeInput } from "../_shared/nfe.ts";
+import { archiveFiles, eventsFromBrasilNfe, lacksSimplesIbsCbs, missingEvents, summarizeNfeXml, type NfeStoredEvent } from "../_shared/nfe-archive.ts";
 
 type AdminRole = "admin_owner" | "admin_manager";
 
@@ -399,6 +400,22 @@ async function updateInvoice(id: string, patch: Record<string, unknown>) {
     .single();
   if (error) throw error;
   return data;
+}
+
+/** Busca na Brasil NFe o XML do cancelamento e das cartas de correção da nota
+ *  e guarda em invoices.events. Com a Chave, o BuscarEventos já devolve o XML. */
+async function saveInvoiceEvents(inv: { id: string; chave: string | null; environment: number }): Promise<NfeStoredEvent[]> {
+  if (!inv.chave) return [];
+  const resp = await brasilNfe<Parameters<typeof eventsFromBrasilNfe>[0] & { Error?: string }>(
+    "BuscarEventos",
+    { TipoAmbiente: inv.environment, Chave: inv.chave },
+  );
+  const events = eventsFromBrasilNfe(resp, decodeBase64Utf8);
+  if (events.length) {
+    const { error } = await adminClient.from("invoices").update({ events }).eq("id", inv.id);
+    if (error) throw error;
+  }
+  return events;
 }
 
 async function getInvoice(id: string) {
@@ -2373,6 +2390,8 @@ serve(async (req) => {
       });
       if (resp.Status === 1) {
         const invoice = await updateInvoice(inv.id, { status: "cancelada", cancelled_at: new Date().toISOString(), message: `Cancelada: ${reason}` });
+        // XML do cancelamento para o contador. Se falhar aqui, a aba Notas busca de novo.
+        await saveInvoiceEvents(inv).catch((err) => console.error("eventos da nota", inv.id, err));
         return json({ data: { invoice } });
       }
       if (resp.Status === 2) {
@@ -2397,6 +2416,7 @@ serve(async (req) => {
       });
       if (resp.Status !== 1) throw new Error(resp.DsMotivo || resp.Error || "A SEFAZ recusou a carta de correção.");
       const invoice = await updateInvoice(inv.id, { correction_seq: seq, message: `Carta de correção ${seq}: ${text}` });
+      await saveInvoiceEvents(inv).catch((err) => console.error("eventos da nota", inv.id, err));
       return json({ data: { invoice } });
     }
 
@@ -2410,6 +2430,134 @@ serve(async (req) => {
       const b64 = await brasilNfe<string>("ObterArquivoNotaFiscal", { ChaveNF: inv.chave, FileType: 2, TipoDocumentoFiscal: 1 });
       if (typeof b64 !== "string" || !b64) throw new Error("A Brasil NFe não devolveu o DANFE.");
       return json({ data: { base64: b64, filename: `DANFE-${inv.numero ?? inv.chave}.pdf` } });
+    }
+
+    // ---- Arquivo das notas para o contador (aba Notas) ----
+    // Dono e financeiro usam: os dois mandam o pacote ao contador.
+    // Só produção: nota de homologação não tem valor fiscal. Entram autorizadas
+    // e canceladas; a recusada não existe para a SEFAZ.
+
+    if (action === "invoices.archive") {
+      const dateStart = isValidDate(payload?.dateStart) ? payload.dateStart : null;
+      const dateEnd = isValidDate(payload?.dateEnd) ? payload.dateEnd : null;
+      const rows: any[] = [];
+      for (let from = 0; ; from += 500) {
+        let q = adminClient
+          .from("invoices")
+          .select("id, status, numero, serie, chave, total, xml, events, correction_seq, created_at, authorized_at, cancelled_at")
+          .eq("environment", 1)
+          .in("status", ["autorizada", "cancelada"])
+          .order("serie")
+          .order("numero")
+          .range(from, from + 499);
+        // Filtro largo pela criação da linha; o dia certo vem do dhEmi do XML.
+        if (dateStart) q = q.gte("created_at", new Date(Date.parse(`${dateStart}T00:00:00${SAO_PAULO_OFFSET}`) - 86400_000).toISOString());
+        if (dateEnd) q = q.lt("created_at", new Date(Date.parse(`${dateEnd}T00:00:00${SAO_PAULO_OFFSET}`) + 2 * 86400_000).toISOString());
+        const { data, error } = await q;
+        if (error) throw error;
+        rows.push(...(data ?? []));
+        if (!data || data.length < 500) break;
+      }
+      const notes = rows
+        .map((r) => {
+          const s = summarizeNfeXml(r.xml);
+          const day = s.emitidaEm ?? (r.authorized_at ?? r.created_at).slice(0, 10);
+          return {
+            id: r.id, status: r.status, numero: r.numero, serie: r.serie, chave: r.chave,
+            emitida_em: day,
+            cancelada_em: r.cancelled_at,
+            destinatario: s.destinatario,
+            documento: s.documento,
+            valor: s.valor ?? r.total,
+            tem_xml: !!r.xml,
+            eventos_pendentes: missingEvents({ status: r.status, correction_seq: r.correction_seq, events: r.events }),
+            ibs_cbs: s.ibsCbs,
+            simples_ibs_cbs: s.simplesIbsCbs,
+            falta_simples_ibs_cbs: lacksSimplesIbsCbs(s),
+          };
+        })
+        .filter((n) => (!dateStart || n.emitida_em >= dateStart) && (!dateEnd || n.emitida_em <= dateEnd));
+      return json({ data: notes });
+    }
+
+    if (action === "invoices.archiveFiles") {
+      const ids = Array.isArray(payload?.ids) ? payload.ids.map(String).slice(0, 300) : [];
+      if (!ids.length) return json({ data: { files: [], missing: [] } });
+      const { data, error } = await adminClient
+        .from("invoices")
+        .select("id, status, numero, serie, chave, environment, xml, events, correction_seq")
+        .in("id", ids)
+        .eq("environment", 1)
+        .in("status", ["autorizada", "cancelada"]);
+      if (error) throw error;
+
+      const files: { path: string; content: string }[] = [];
+      const missing: string[] = [];
+      for (const inv of data ?? []) {
+        if (!inv.chave || !inv.xml) {
+          missing.push(`Nota ${inv.numero ?? "sem número"}: o XML não está salvo.`);
+          continue;
+        }
+        let events = (inv.events ?? []) as NfeStoredEvent[];
+        if (missingEvents({ ...inv, events })) {
+          try {
+            const found = await saveInvoiceEvents(inv);
+            if (found.length) events = found;
+          } catch (err) {
+            console.error("eventos da nota", inv.id, err);
+          }
+          if (missingEvents({ ...inv, events })) {
+            missing.push(`Nota ${inv.numero}: a Brasil NFe não devolveu o XML do ${inv.status === "cancelada" ? "cancelamento" : "evento"}. Baixe de novo mais tarde.`);
+          }
+        }
+        files.push(...archiveFiles({ status: inv.status, chave: inv.chave, xml: inv.xml, events }));
+      }
+      return json({ data: { files, missing } });
+    }
+
+    // ---- Dados do contador (aba Notas) ----
+    // Anexo do Simples e receita dos 12 meses para a alíquota de IBS e CBS do
+    // Simples na nota de 2027. A Moza repassa para o painel da Brasil NFe.
+
+    if (action === "fiscal.get") {
+      const { data, error } = await adminClient
+        .from("fiscal_settings")
+        .select("simples_anexo, inicio_atividade, receitas, updated_by, updated_at")
+        .eq("id", 1)
+        .maybeSingle();
+      if (error) throw error;
+      return json({ data: data ?? { simples_anexo: null, inicio_atividade: null, receitas: {}, updated_by: null, updated_at: null } });
+    }
+
+    if (action === "fiscal.save") {
+      const anexo = payload?.simples_anexo ?? null;
+      if (anexo !== null && !["I", "II", "III", "IV", "V"].includes(anexo)) throw new Error("Escolha o anexo do Simples Nacional.");
+      const inicio = payload?.inicio_atividade || null;
+      if (inicio !== null && !isValidDate(inicio)) throw new Error("Data de início de atividade inválida.");
+      const raw = (payload?.receitas ?? {}) as Record<string, unknown>;
+      const receitas: Record<string, number> = {};
+      for (const [month, value] of Object.entries(raw)) {
+        if (value === null || value === "") continue;
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error(`Mês inválido: ${month}.`);
+        const n = Math.round(Number(value) * 100) / 100;
+        if (!Number.isFinite(n) || n < 0) throw new Error(`Receita inválida em ${month}.`);
+        if (n > 99_999_999) throw new Error(`Receita alta demais em ${month}. Confira o número.`);
+        receitas[month] = n;
+      }
+      const { data, error } = await adminClient
+        .from("fiscal_settings")
+        .upsert({
+          id: 1,
+          simples_anexo: anexo,
+          inicio_atividade: inicio,
+          receitas,
+          updated_by: admin.username,
+          updated_at: new Date().toISOString(),
+        })
+        .select("simples_anexo, inicio_atividade, receitas, updated_by, updated_at")
+        .single();
+      if (error) throw error;
+      return json({ data });
     }
 
     // ---- Nota agrupada ----

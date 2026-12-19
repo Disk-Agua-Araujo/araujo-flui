@@ -117,6 +117,38 @@ export type InvoiceGroupRow = {
   invoices: InvoiceSummary[];
 };
 
+/** Nota de produção na aba Notas (arquivo para o contador). */
+export type ArchivedInvoice = {
+  id: string;
+  status: "autorizada" | "cancelada";
+  numero: number | null;
+  serie: number | null;
+  chave: string | null;
+  /** Dia da emissão, AAAA-MM-DD (do dhEmi do XML). */
+  emitida_em: string;
+  cancelada_em: string | null;
+  destinatario: string | null;
+  documento: string | null;
+  valor: number | null;
+  tem_xml: boolean;
+  /** Cancelada sem o XML do cancelamento guardado (é buscado ao baixar). */
+  eventos_pendentes: boolean;
+  ibs_cbs: boolean;
+  simples_ibs_cbs: boolean;
+  /** Emitida quando a alíquota de IBS e CBS do Simples já era exigida, e sem ela. */
+  falta_simples_ibs_cbs: boolean;
+};
+
+/** O que o contador passa para a nota de 2027 (IBS e CBS do Simples). */
+export type FiscalSettings = {
+  simples_anexo: "I" | "II" | "III" | "IV" | "V" | null;
+  inicio_atividade: string | null;
+  /** Receita bruta do mês, como no PGDAS: {"2026-11": 13959.4}. */
+  receitas: Record<string, number>;
+  updated_by: string | null;
+  updated_at: string | null;
+};
+
 export type FinanceKind = "entrada" | "saida";
 
 export type FinanceEntry = {
@@ -614,6 +646,17 @@ export const adminApi = {
     callAdminApi<{ invoice: InvoiceRow }>("invoices.correct", { invoiceId, text }),
   getInvoiceFile: (invoiceId: string, type: "xml" | "danfe") =>
     callAdminApi<{ content?: string; base64?: string; filename: string }>("invoices.file", { invoiceId, type }),
+
+  /** Notas de produção do período (autorizadas e canceladas), sem o XML. */
+  listArchivedInvoices: (dateStart?: string, dateEnd?: string) =>
+    callAdminApi<ArchivedInvoice[]>("invoices.archive", { dateStart, dateEnd }),
+  /** XMLs das notas e dos eventos (cancelamento, carta de correção), até 300 notas por vez. */
+  getArchiveFiles: (ids: string[]) =>
+    callAdminApi<{ files: { path: string; content: string }[]; missing: string[] }>("invoices.archiveFiles", { ids }),
+
+  getFiscalSettings: () => callAdminApi<FiscalSettings>("fiscal.get"),
+  saveFiscalSettings: (payload: Pick<FiscalSettings, "simples_anexo" | "inicio_atividade" | "receitas">) =>
+    callAdminApi<FiscalSettings>("fiscal.save", payload),
 
   // Nota agrupada: vários pedidos de um cliente numa NF-e só.
   groupCandidates: (customerId: string, dateStart: string, dateEnd: string) =>
